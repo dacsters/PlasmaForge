@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Antorcha de Plasma — Arco No Transferido 900 kW</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+  background:#000;
+  color:#aaa;
+  font-family:'Courier New',monospace;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  padding:16px;
+  gap:10px;
+  min-height:100vh;
+}
+h1 { font-size:12px; letter-spacing:3px; color:#5af; }
+h2 { font-size:10px; color:#446; letter-spacing:2px; font-weight:normal; }
+
+/* ── Canvas ── */
+#frame {
+  position:relative;
+  width:360px; height:540px;
+  border:1px solid #0a1520;
+  overflow:hidden;
+  background:#000;
+}
+canvas.layer {
+  position:absolute; top:0; left:0;
+  width:360px; height:540px;
+  image-rendering:auto;
+}
+#cvGlow  { filter:blur(9px); opacity:0.5; }
+#cvMain  { mix-blend-mode:screen; }
+#cvOverlay { /* electrode drawn here, on top */ }
+
+/* ── Controls ── */
+.panel {
+  display:flex; gap:14px;
+  align-items:flex-end;
+  flex-wrap:wrap;
+  justify-content:center;
+}
+.ctrl {
+  display:flex; flex-direction:column;
+  align-items:center; gap:2px;
+  font-size:10px; color:#445;
+}
+.ctrl b { color:#4af; font-size:13px; font-weight:normal; min-width:5ch; text-align:center; }
+input[type=range] { width:95px; accent-color:#4af; cursor:pointer; }
+.gas-toggle {
+  display:flex; border:1px solid #336; overflow:hidden;
+}
+.gas-btn {
+  background:#001122; color:#446; border:none; padding:5px 14px;
+  font-family:inherit; font-size:11px; cursor:pointer; letter-spacing:1px;
+  transition:all 0.15s;
+}
+.gas-btn.active { background:#003366; color:#7df; }
+button.reset {
+  background:#001122; color:#f64; border:1px solid #633;
+  padding:5px 14px; font-family:inherit; font-size:10px;
+  letter-spacing:1px; cursor:pointer;
+}
+button.reset:hover { background:#221100; }
+
+/* ── Stats ── */
+.stats {
+  display:grid; grid-template-columns:repeat(3,1fr);
+  gap:6px; width:360px;
+}
+.stat-box {
+  background:#040810;
+  border:1px solid #0d1a24;
+  padding:4px 8px;
+  font-size:9px; color:#446;
+  display:flex; flex-direction:column; gap:1px;
+}
+.stat-box b { font-size:12px; color:#5bf; font-weight:normal; }
+.stat-box.hi b { color:#fa8; }
+
+/* ── Legend ── */
+.legend-row { display:flex; align-items:center; gap:8px; font-size:9px; color:#334; }
+#legBar { width:180px; height:6px; border:1px solid #112; }
+</style>
+</head>
+<body>
+
+<h1>ANTORCHA DE PLASMA · ARCO NO TRANSFERIDO</h1>
+<h2>POTENCIA: 900 kW · MHD 2D COMPRESIBLE</h2>
+
+<div id="frame">
+  <canvas id="cvGlow"    class="layer" width="72" height="108"></canvas>
+  <canvas id="cvMain"    class="layer" width="72" height="108"></canvas>
+  <canvas id="cvOverlay" class="layer" width="72" height="108"></canvas>
+</div>
+
+<div class="panel">
+  <!-- Gas selector -->
+  <div class="ctrl">
+    Gas plasma
+    <div class="gas-toggle">
+      <button class="gas-btn active" id="btnAire"  onclick="selectGas('air')">AIRE</button>
+      <button class="gas-btn"        id="btnArgon" onclick="selectGas('argon')">ARGÓN</button>
+    </div>
+  </div>
+
+  <div class="ctrl">
+    <b id="lPow">900</b>Potencia (kW)
+    <input type="range" id="sPow" min="100" max="1000" step="10" value="900">
+  </div>
+  <div class="ctrl">
+    <b id="lFlow">1.0</b>Flujo gas (arb.)
+    <input type="range" id="sFlow" min="0.2" max="3" step="0.1" value="1">
+  </div>
+  <div class="ctrl">
+    <b id="lMag">1.0</b>Campo B (T)
+    <input type="range" id="sMag" min="0" max="3" step="0.1" value="1">
+  </div>
+  <button class="reset" onclick="resetSim()">↺ RESET</button>
+</div>
+
+<div class="stats">
+  <div class="stat-box hi">
+    <span>T_max (núcleo)</span>
+    <b id="sTmax">— K</b>
+  </div>
+  <div class="stat-box">
+    <span>V_jet (boquilla)</span>
+    <b id="sVjet">— m/s</b>
+  </div>
+  <div class="stat-box">
+    <span>Potencia efectiva</span>
+    <b id="sPeff">— kW</b>
+  </div>
+  <div class="stat-box">
+    <span>Gas</span>
+    <b id="sGas">Aire</b>
+  </div>
+  <div class="stat-box">
+    <span>Ionización</span>
+    <b id="sIon">—%</b>
+  </div>
+  <div class="stat-box">
+    <span>FPS</span>
+    <b id="sFPS">—</b>
+  </div>
+</div>
+
+<div class="legend-row">
+  <span>Frío (300 K)</span>
+  <canvas id="legBar" width="180" height="6"></canvas>
+  <span id="legMax">15 000 K</span>
+</div>
+
+<script>
+"use strict";
+
+// ── Rejilla ───────────────────────────────────────────────────────────────────
+const NX = 72, NY = 108;
+const N  = NX * NY;
+const DT   = 0.13;
+const ITER = 12;
+
+// Escala física: 1 unidad sim ≈ 1100 K, rango 0–15 000 K
+const T_K_SCALE = 1100;   // K por unidad
+const T_DISPLAY = 14;     // unidades sim que saturan la paleta
+const V_M_SCALE = 180;    // (m/s) por unidad de velocidad sim
+
+const IX = (x, y) => x + y * NX;
+
+// ── Estado ────────────────────────────────────────────────────────────────────
+let u, v, u0, v0, T, T0, pBuf, dvBuf;
+function alloc() {
+  u = new Float32Array(N); v  = new Float32Array(N);
+  u0= new Float32Array(N); v0 = new Float32Array(N);
+  T = new Float32Array(N); T0 = new Float32Array(N);
+  pBuf = new Float32Array(N); dvBuf = new Float32Array(N);
+}
+
+// ── Propiedades de cada gas ───────────────────────────────────────────────────
+const GAS_PROPS = {
+  air: {
+    visc:     0.000075,
+    diff:     0.000038,
+    // Disociación de N₂/O₂: sumidero de energía por encima de ~7 000 K
+    dissThr:  6.0,      // umbral (sim units ≈ 6 600 K)
+    dissRate: 0.0025,   // fracción de energía absorbida por disociación
+    // Pérdida radiativa (bremsstrahlung + líneas): escala con T²
+    radCoeff: 0.0014,
+    tMax_K:   14000,    // temperatura representativa núcleo
+    pal:      'air',
+    label:    'Aire',
+  },
+  argon: {
+    visc:     0.000082,
+    diff:     0.000018, // monoa tómico → menor difusividad térmica
+    dissThr:  999,      // sin disociación molecular
+    dissRate: 0,
+    radCoeff: 0.0009,   // menos radiación
+    tMax_K:   16000,
+    pal:      'argon',
+    label:    'Argón',
+  },
+};
+
+let gasType = 'air';
+let gas = GAS_PROPS.air;
+
+// ── Parámetros de usuario ─────────────────────────────────────────────────────
+const P = { pow: 900, flow: 1.0, mag: 1.0 };
+
+document.getElementById('sPow').oninput  = e => { P.pow  = +e.target.value; document.getElementById('lPow').textContent  = P.pow; };
+document.getElementById('sFlow').oninput = e => { P.flow = +e.target.value; document.getElementById('lFlow').textContent = P.flow.toFixed(1); };
+document.getElementById('sMag').oninput  = e => { P.mag  = +e.target.value; document.getElementById('lMag').textContent  = P.mag.toFixed(1); };
+
+function selectGas(type) {
+  gasType = type;
+  gas = GAS_PROPS[type];
+  document.getElementById('btnAire').classList.toggle('active',  type==='air');
+  document.getElementById('btnArgon').classList.toggle('active', type==='argon');
+  document.getElementById('sGas').textContent = gas.label;
+  document.getElementById('legMax').textContent = (gas.tMax_K/1000).toFixed(0)+' 000 K';
+  buildPalette();
+  drawLegend();
+  // Reseteo suave al cambiar gas (temperatura se disipa, no flash)
+  for (let k = 0; k < N; k++) T[k] *= 0.3;
+}
+
+// ── Solver fluidos (Stam Stable Fluids) ──────────────────────────────────────
+function setBnd(b, x) {
+  for (let j = 1; j < NY-1; j++) {
+    x[IX(0,j)]    = b===1 ? -x[IX(1,j)]    : x[IX(1,j)];
+    x[IX(NX-1,j)] = b===1 ? -x[IX(NX-2,j)] : x[IX(NX-2,j)];
+  }
+  for (let i = 1; i < NX-1; i++) {
+    x[IX(i,0)]    = b===2 ? -x[IX(i,1)]    : x[IX(i,1)];
+    x[IX(i,NY-1)] = b===2 ? -x[IX(i,NY-2)] : x[IX(i,NY-2)];
+  }
+  x[IX(0,0)]       = 0.5*(x[IX(1,0)]       + x[IX(0,1)]);
+  x[IX(NX-1,0)]    = 0.5*(x[IX(NX-2,0)]    + x[IX(NX-1,1)]);
+  x[IX(0,NY-1)]    = 0.5*(x[IX(1,NY-1)]    + x[IX(0,NY-2)]);
+  x[IX(NX-1,NY-1)] = 0.5*(x[IX(NX-2,NY-1)] + x[IX(NX-1,NY-2)]);
+}
+
+function linSolve(b, x, x0, a, c) {
+  const inv = 1.0 / c;
+  for (let k = 0; k < ITER; k++) {
+    for (let j = 1; j < NY-1; j++) {
+      for (let i = 1; i < NX-1; i++) {
+        x[IX(i,j)] = (x0[IX(i,j)] + a*(
+          x[IX(i-1,j)] + x[IX(i+1,j)] +
+          x[IX(i,j-1)] + x[IX(i,j+1)]
+        )) * inv;
+      }
+    }
+    setBnd(b, x);
+  }
+}
+
+function diffuse(b, x, x0, coeff) {
+  const a = DT * coeff * (NX-2) * (NY-2);
+  linSolve(b, x, x0, a, 1 + 4*a);
+}
+
+function project() {
+  const hx = 1.0/NX, hy = 1.0/NY;
+  for (let j = 1; j < NY-1; j++) {
+    for (let i = 1; i < NX-1; i++) {
+      dvBuf[IX(i,j)] = -0.5*(hx*(u[IX(i+1,j)]-u[IX(i-1,j)]) + hy*(v[IX(i,j+1)]-v[IX(i,j-1)]));
+      pBuf[IX(i,j)]  = 0;
+    }
+  }
+  setBnd(0,dvBuf); setBnd(0,pBuf);
+  linSolve(0, pBuf, dvBuf, 1, 4);
+  for (let j = 1; j < NY-1; j++) {
+    for (let i = 1; i < NX-1; i++) {
+      u[IX(i,j)] -= 0.5*NX*(pBuf[IX(i+1,j)]-pBuf[IX(i-1,j)]);
+      v[IX(i,j)] -= 0.5*NY*(pBuf[IX(i,j+1)]-pBuf[IX(i,j-1)]);
+    }
+  }
+  setBnd(1,u); setBnd(2,v);
+}
+
+function advect(b, d, d0, uu, vv) {
+  const dtx = DT*(NX-2), dty = DT*(NY-2);
+  for (let j = 1; j < NY-1; j++) {
+    for (let i = 1; i < NX-1; i++) {
+      let x = i - dtx*uu[IX(i,j)];
+      let y = j - dty*vv[IX(i,j)];
+      if (x < 0.5) x = 0.5; else if (x > NX-1.5) x = NX-1.5;
+      if (y < 0.5) y = 0.5; else if (y > NY-1.5) y = NY-1.5;
+      const i0=x|0, i1=i0+1, j0=y|0, j1=j0+1;
+      const s1=x-i0, s0=1-s1, t1=y-j0, t0=1-t1;
+      d[IX(i,j)] = s0*(t0*d0[IX(i0,j0)]+t1*d0[IX(i0,j1)])
+                 + s1*(t0*d0[IX(i1,j0)]+t1*d0[IX(i1,j1)]);
+    }
+  }
+  setBnd(b, d);
+}
+
+// ── Paso de física ────────────────────────────────────────────────────────────
+// Geometría de la antorcha de arco no transferido:
+//   - Ambos electrodos están DENTRO del cuerpo de la antorcha (zona inferior del canvas).
+//   - Lo que se simula es el JET de plasma que sale de la boquilla.
+//   - La boquilla está a y = NOZZLE_Y (fila fija), centrada en cx.
+//   - Arriba de la boquilla: dominio del plasma libre.
+
+const NOZZLE_Y = NY - 12; // posición de la boquilla
+const NOZZLE_R = 5;        // radio de la boquilla (celdas)
+const CX       = NX >> 1;  // eje central
+
+let stat_tmax = 0, stat_vjet = 0, stat_ion = 0;
+
+function step() {
+  const powScale = P.pow / 900;  // escala lineal de potencia
+  const G = P.flow;
+  const B = P.mag;
+
+  u0.fill(0); v0.fill(0); T0.fill(0);
+
+  // ── 1. Fuente de plasma en la boquilla ────────────────────────────────────
+  // La antorcha inyecta plasma caliente con velocidad axial alta.
+  // Perfil de velocidad: tipo sombrero (top-hat) con caída suave.
+  for (let di = -(NOZZLE_R+1); di <= NOZZLE_R+1; di++) {
+    const r2 = di*di;
+    if (r2 <= (NOZZLE_R+1)*(NOZZLE_R+1)) {
+      const w = Math.exp(-r2 / (NOZZLE_R * NOZZLE_R * 0.5));
+      const ix = CX + di;
+      if (ix < 1 || ix > NX-2) continue;
+      // Temperatura en la boquilla: proporcional a potencia, limitada por disipación
+      T0[IX(ix, NOZZLE_Y)]     += powScale * 95 * w;
+      T0[IX(ix, NOZZLE_Y-1)]   += powScale * 60 * w;
+      // Velocidad axial del jet (hacia arriba: v negativo en coord. pantalla)
+      v0[IX(ix, NOZZLE_Y)]     -= G * powScale * 5.5 * w;
+      v0[IX(ix, NOZZLE_Y-1)]   -= G * powScale * 4.0 * w;
+    }
+  }
+
+  // Flujo de gas entrante por la parte inferior (alimentación de la antorcha)
+  // Zona anular alrededor de la boquilla (gas frío que se mezcla)
+  for (let di = -(NOZZLE_R+8); di <= NOZZLE_R+8; di++) {
+    const adx = Math.abs(di);
+    if (adx >= NOZZLE_R+2 && adx <= NOZZLE_R+7) {
+      const ix = CX + di;
+      if (ix < 1 || ix > NX-2) continue;
+      v0[IX(ix, NY-2)] -= G * 1.8;
+    }
+  }
+
+  // ── 2. Efecto pinch magnético (j × B) ─────────────────────────────────────
+  // Arco no transferido: la corriente va del cátodo al ánodo DENTRO de la antorcha.
+  // El campo magnético propio del arco comprime el jet (efecto z-pinch).
+  if (B > 0.01) {
+    for (let j = 3; j < NOZZLE_Y; j++) {
+      for (let i = 1; i < NX-1; i++) {
+        const Tij = T[IX(i,j)];
+        if (Tij > 0.15) {
+          // Conductividad eléctrica ∝ T^(3/2) / ln(Lambda) (aprox.)
+          const sigma = Math.min(1, Tij * Tij / 30.0);
+          const dx = i - CX;
+          // Fuerza de Lorentz: inward radial + axial
+          u0[IX(i,j)] -= B * powScale * sigma * dx * 0.006;
+          v0[IX(i,j)] -= B * powScale * sigma * 0.005;
+        }
+      }
+    }
+  }
+
+  // ── 3. Flotabilidad: gas caliente asciende ────────────────────────────────
+  for (let j = 1; j < NOZZLE_Y; j++) {
+    for (let i = 1; i < NX-1; i++) {
+      v0[IX(i,j)] -= T[IX(i,j)] * 0.026;
+    }
+  }
+
+  // ── 4. Paso de velocidad ──────────────────────────────────────────────────
+  for (let k = 0; k < N; k++) {
+    u[k] += DT * u0[k];
+    v[k] += DT * v0[k];
+  }
+  setBnd(1,u); setBnd(2,v);
+
+  u0.set(u); v0.set(v);
+  diffuse(1, u, u0, gas.visc);
+  diffuse(2, v, v0, gas.visc);
+  project();
+
+  u0.set(u); v0.set(v);
+  advect(1, u, u0, u0, v0);
+  advect(2, v, v0, u0, v0);
+  project();
+
+  // Frontera superior: salida libre
+  for (let i = 1; i < NX-1; i++) {
+    v[IX(i,0)] = v[IX(i,1)];
+    v[IX(i,1)] = Math.min(v[IX(i,1)], 0);
+    T[IX(i,0)] = 0;
+    T[IX(i,1)] *= 0.85;
+  }
+
+  // ── 5. Paso de temperatura ────────────────────────────────────────────────
+  for (let k = 0; k < N; k++) T[k] += DT * T0[k];
+
+  // Disipación global: pérdidas por radiación + conducción a paredes
+  for (let k = 0; k < N; k++) {
+    const Tk = T[k];
+    // Pérdida radiativa: ε·σ·T^4 (simplificado como ~ coeff·T²)
+    T[k] = Math.max(0, Tk - DT * gas.radCoeff * Tk * Tk);
+  }
+
+  // Disociación molecular (solo aire): absorbe energía sobre el umbral
+  if (gas.dissRate > 0) {
+    for (let k = 0; k < N; k++) {
+      if (T[k] > gas.dissThr) {
+        T[k] -= DT * gas.dissRate * (T[k] - gas.dissThr);
+      }
+    }
+  }
+
+  // Enfriamiento en paredes laterales (refrigeración por agua del cuerpo)
+  for (let j = 0; j < NY; j++) {
+    T[IX(0,j)]    *= 0.90;
+    T[IX(NX-1,j)] *= 0.90;
+  }
+
+  // Zona dentro del cuerpo de la antorcha (debajo de la boquilla):
+  // la temperatura se bloquea — no hay física libre ahí
+  for (let j = NOZZLE_Y+1; j < NY; j++) {
+    for (let i = 0; i < NX; i++) {
+      T[IX(i,j)] = 0;
+      u[IX(i,j)] = 0;
+      v[IX(i,j)] = 0;
+    }
+  }
+
+  // Difusión + advección de temperatura
+  T0.set(T);
+  diffuse(0, T, T0, gas.diff);
+  T0.set(T);
+  advect(0, T, T0, u, v);
+  for (let k = 0; k < N; k++) if (T[k] < 0) T[k] = 0;
+
+  // ── 6. Estadísticas ───────────────────────────────────────────────────────
+  stat_tmax = 0;
+  let vjet_sum = 0, vjet_n = 0;
+  let ion_sum = 0;
+  for (let k = 0; k < N; k++) {
+    if (T[k] > stat_tmax) stat_tmax = T[k];
+    // Ionización: fracción de celdas con T > umbral de ionización
+    const thr = gasType === 'argon' ? 7.0 : 5.5; // ~7700 K aire / ~8500 K argón
+    if (T[k] > thr) ion_sum++;
+  }
+  // Velocidad del jet en la boquilla
+  for (let di = -NOZZLE_R; di <= NOZZLE_R; di++) {
+    const ix = CX + di;
+    if (ix < 0 || ix >= NX) continue;
+    vjet_sum += Math.abs(v[IX(ix, NOZZLE_Y)]);
+    vjet_n++;
+  }
+  stat_vjet = vjet_n > 0 ? vjet_sum / vjet_n : 0;
+  stat_ion  = (ion_sum / N) * 100;
+}
+
+// ── Paletas de color ──────────────────────────────────────────────────────────
+// Aire: transiciones espectrales de arco en aire (N₂⁺, O⁺, N⁺)
+//   frío → azul oscuro → azul-violeta → azul-blanco → blanco-amarillo → blanco
+const STOPS_AIR = [
+  [0.00,   0,   0,   4],
+  [0.06,   3,   1,  25],
+  [0.16,  10,   5,  75],
+  [0.28,  30,  15, 140],
+  [0.42,  20,  65, 195],   // azul brillante (N₂⁺ 391 nm, O 436 nm)
+  [0.57,   5, 145, 215],
+  [0.68,  40, 200, 228],   // cian (arco caliente)
+  [0.79, 130, 240, 255],
+  [0.89, 215, 252, 255],
+  [0.96, 255, 255, 185],   // blanco-amarillo (máximo potencia)
+  [1.00, 255, 255, 255],
+];
+
+// Argón: líneas espectrales Ar⁺/Ar²⁺
+//   frío → púrpura oscuro → violeta → azul-violeta → azul brillante → blanco
+const STOPS_ARGON = [
+  [0.00,   0,   0,   5],
+  [0.06,   8,   0,  28],
+  [0.16,  30,   5,  80],
+  [0.28,  80,  10, 150],   // violeta (Ar 415 nm)
+  [0.43, 120,  20, 200],   // azul-violeta (Ar⁺)
+  [0.57,  80,  80, 230],
+  [0.68,  60, 140, 250],   // azul-cian (alta ionización)
+  [0.79, 120, 200, 255],
+  [0.88, 200, 235, 255],
+  [0.95, 240, 250, 255],   // blanco-azulado (T > 14 000 K)
+  [1.00, 255, 255, 255],
+];
+
+const PAL_SIZE = 1024;
+let PAL = new Uint8Array(PAL_SIZE * 3);
+
+function buildPalette() {
+  const stops = gasType === 'argon' ? STOPS_ARGON : STOPS_AIR;
+  for (let i = 0; i < PAL_SIZE; i++) {
+    const t = i / (PAL_SIZE - 1);
+    let s0 = stops[0], s1 = stops[stops.length-1];
+    for (let k = 0; k < stops.length-1; k++) {
+      if (t <= stops[k+1][0]) { s0 = stops[k]; s1 = stops[k+1]; break; }
+    }
+    const span = s1[0]-s0[0];
+    const f    = span > 1e-9 ? (t-s0[0])/span : 1;
+    PAL[i*3]   = (s0[1] + f*(s1[1]-s0[1]) + 0.5) | 0;
+    PAL[i*3+1] = (s0[2] + f*(s1[2]-s0[2]) + 0.5) | 0;
+    PAL[i*3+2] = (s0[3] + f*(s1[3]-s0[3]) + 0.5) | 0;
+  }
+}
+
+function drawLegend() {
+  const lc  = document.getElementById('legBar');
+  const lct = lc.getContext('2d');
+  const img = lct.createImageData(180, 6);
+  const pd  = img.data;
+  for (let i = 0; i < 180; i++) {
+    const idx = (i/179*(PAL_SIZE-1))|0;
+    for (let row = 0; row < 6; row++) {
+      const p = (row*180+i)*4;
+      pd[p]   = PAL[idx*3];
+      pd[p+1] = PAL[idx*3+1];
+      pd[p+2] = PAL[idx*3+2];
+      pd[p+3] = 255;
+    }
+  }
+  lct.putImageData(img, 0, 0);
+}
+
+// ── Render ────────────────────────────────────────────────────────────────────
+const cvMain    = document.getElementById('cvMain');
+const cvGlow    = document.getElementById('cvGlow');
+const cvOverlay = document.getElementById('cvOverlay');
+const ctxM      = cvMain.getContext('2d');
+const ctxG      = cvGlow.getContext('2d');
+const ctxO      = cvOverlay.getContext('2d');
+const imgM      = ctxM.createImageData(NX, NY);
+const pxM       = imgM.data;
+
+function render() {
+  const palScale = (PAL_SIZE-1) / T_DISPLAY;
+
+  for (let k = 0; k < N; k++) {
+    const idx = Math.min(PAL_SIZE-1, (T[k] * palScale) | 0);
+    const p   = k * 4;
+    pxM[p]   = PAL[idx*3];
+    pxM[p+1] = PAL[idx*3+1];
+    pxM[p+2] = PAL[idx*3+2];
+    pxM[p+3] = 255;
+  }
+  ctxM.putImageData(imgM, 0, 0);
+  ctxG.putImageData(imgM, 0, 0);
+
+  // ── Dibujar geometría de la antorcha (overlay) ───────────────────────────
+  ctxO.clearRect(0, 0, NX, NY);
+
+  const ny_body = NY - NOZZLE_Y; // filas del cuerpo de la antorcha
+  const body_top = NOZZLE_Y;
+
+  // Cuerpo principal de la antorcha (acero inoxidable)
+  ctxO.fillStyle = '#1c1c20';
+  ctxO.fillRect(0, body_top, NX, ny_body);
+
+  // Costillas de refrigeración (izquierda y derecha)
+  ctxO.fillStyle = '#282830';
+  for (let rib = 0; rib < 3; rib++) {
+    const ry = body_top + 2 + rib * 3;
+    ctxO.fillRect(0, ry, CX - NOZZLE_R - 3, 2);
+    ctxO.fillRect(CX + NOZZLE_R + 3, ry, NX - CX - NOZZLE_R - 3, 2);
+  }
+
+  // Electrodo visible (borde superior de la antorcha)
+  ctxO.fillStyle = '#2a2a2a';
+  ctxO.fillRect(0, body_top, NX, 2);
+
+  // Labios de la boquilla (nozzle lips)
+  ctxO.fillStyle = '#3a3a40';
+  ctxO.fillRect(CX - NOZZLE_R - 2, body_top - 2, 2, 4);
+  ctxO.fillRect(CX + NOZZLE_R,     body_top - 2, 2, 4);
+
+  // Resplandor del arco en la boquilla
+  const glow = ctxO.createRadialGradient(CX, body_top, 0, CX, body_top, NOZZLE_R + 4);
+  const glowColor = gasType === 'argon' ? '140,80,255' : '80,160,255';
+  glow.addColorStop(0,    `rgba(255,255,255,0.95)`);
+  glow.addColorStop(0.2,  `rgba(${glowColor},0.8)`);
+  glow.addColorStop(0.7,  `rgba(${glowColor},0.25)`);
+  glow.addColorStop(1,    `rgba(0,0,0,0)`);
+  ctxO.fillStyle = glow;
+  ctxO.fillRect(CX - NOZZLE_R - 5, body_top - 5, (NOZZLE_R+5)*2, 10);
+
+  // Etiqueta de potencia en el cuerpo de la antorcha
+  ctxO.fillStyle = '#446';
+  ctxO.font = '3px monospace';
+  ctxO.fillText('900 kW', 2, body_top + 8);
+  ctxO.fillText(gas.label.toUpperCase(), 2, body_top + 12);
+
+  // ── Stats (actualizados cada ~200ms) ─────────────────────────────────────
+  const tK  = (stat_tmax * T_K_SCALE).toFixed(0);
+  const vMs = (stat_vjet * V_M_SCALE).toFixed(0);
+  const eff = Math.min(100, (stat_tmax / T_DISPLAY * 100)).toFixed(1);
+  document.getElementById('sTmax').textContent = `${tK} K`;
+  document.getElementById('sVjet').textContent = `${vMs} m/s`;
+  document.getElementById('sPeff').textContent = `${(P.pow * eff / 100).toFixed(0)} kW`;
+  document.getElementById('sIon').textContent  = `${stat_ion.toFixed(2)}%`;
+}
+
+// ── Bucle principal ───────────────────────────────────────────────────────────
+let frameCount = 0, lastFPS = 0;
+const SUBSTEPS = 2;
+
+function loop(ts) {
+  for (let s = 0; s < SUBSTEPS; s++) step();
+  render();
+  frameCount++;
+  if (ts - lastFPS >= 1000) {
+    document.getElementById('sFPS').textContent = `${frameCount}`;
+    frameCount = 0; lastFPS = ts;
+  }
+  requestAnimationFrame(loop);
+}
+
+function resetSim() { alloc(); }
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+buildPalette();
+drawLegend();
+alloc();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
